@@ -43,22 +43,12 @@ while ($true) {
     }
 
     "3" {
-      $confirm = (Read-Host "This will remove this tool's phishing simulation M365 rules. Continue? (y/N)").Trim().ToLower()
+      $confirm = (Read-Host "This will remove all phishing simulation M365 rules. Continue? (y/N)").Trim().ToLower()
       if ($confirm -ne "y" -and $confirm -ne "yes") {
         Write-Host "Cancelled." -ForegroundColor Yellow
         continue
       }
-      $statePath = Join-Path $scriptDir ".m365-state.json"
-      if (Test-Path $statePath) {
-        & $undoScript
-      } else {
-        $ipToRemove = (Read-Host "No local state found. Enter Public IP to remove from Defender/URL (or press Enter to remove Connector & SCL rule only)").Trim()
-        if ([string]::IsNullOrWhiteSpace($ipToRemove)) {
-          & $undoScript
-        } else {
-          & $undoScript -PublicIp $ipToRemove -SimUrl "$ipToRemove/*"
-        }
-      }
+      & $undoScript
     }
 
     "0" {
