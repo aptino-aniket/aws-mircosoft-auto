@@ -6,8 +6,12 @@ Follow these steps in order to start your AWS EC2 phishing simulation server, fe
 
 ## Step 1: One-Time Prerequisites
 
-### 1.1 Install AWS CLI & Sign In
-1. Install [AWS CLI v2](https://aws.amazon.com/cli/) if not already installed.
+### 1.1 Check AWS CLI & Sign In
+1. **AWS CLI** is likely already installed on your laptop — check by running:
+   ```powershell
+   aws --version
+   ```
+   If it is **not** installed, please install [AWS CLI v2](https://aws.amazon.com/cli/) and restart PowerShell.
 2. Configure your credentials (needs `ec2:StartInstances` and `ec2:DescribeInstances` permissions):
    ```powershell
    aws configure
