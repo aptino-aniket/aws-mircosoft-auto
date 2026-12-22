@@ -6,6 +6,7 @@ PowerShell automation scripts to start an AWS EC2 instance, fetch its current pu
 
 | Script | Purpose |
 | --- | --- |
+| `run-menu.bat` | One-click Windows launcher for `menu.ps1` (double-click in File Explorer) |
 | `menu.ps1` | Single interactive entry point (`1`, `2`, `3`, `0`) |
 | `start-and-whitelist.ps1` | Starts the EC2 instance, waits until running, fetches its public IP, and runs `configure-m365.ps1` |
 | `configure-m365.ps1` | Creates or updates the Exchange Inbound Connector, Defender Phishing Simulation override, Advanced Delivery simulation URL, and `SCL -1` Transport Rule |
@@ -26,13 +27,13 @@ PowerShell automation scripts to start an AWS EC2 instance, fetch its current pu
    - **Exchange Administrator** (or Global Admin) — for the Inbound Connector and `SCL -1` Transport Rule
    - **Security Administrator** (or Global Admin) — for Defender Advanced Delivery & Tenant Allow/Block List URLs
 
-## Quick Start (1 Command)
+## Quick Start (1-Click)
 
-```powershell
-git clone https://github.com/aptino-aniket/aws-mircosoft-auto.git
-cd aws-mircosoft-auto
-.\menu.ps1
-```
+1. Clone or download the repo:
+   ```powershell
+   git clone https://github.com/aptino-aniket/aws-mircosoft-auto.git
+   ```
+2. Double-click **`run-menu.bat`** *(or run `.\menu.ps1` in PowerShell)*.
 
 You will see:
 

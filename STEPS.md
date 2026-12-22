@@ -46,11 +46,11 @@ cd aws-mircosoft-auto
 
 ---
 
-## Step 3: Run the Menu
+## Step 3: Run the Menu (1-Click)
 
-```powershell
-.\menu.ps1
-```
+Double-click **`run-menu.bat`** in File Explorer (no need to type anything or change execution policy).
+
+*(Or run from PowerShell: `.\menu.ps1`)*
 
 You will see:
 ```text
