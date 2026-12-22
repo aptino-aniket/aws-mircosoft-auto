@@ -59,7 +59,7 @@ Then it automatically:
 
 ### Option `2` — Configure M365 only
 Prompts for an existing **Public IP** and **simulation sender domains**, then idempotently creates or updates:
-1. **Exchange Inbound Connector** — `Aptino Phishing Simulation Engine` (IP-trusted)
+1. **Exchange Inbound Connector** — `Aptino Phishing Simulation Engine` (`Partner` → Office 365, IP-trusted, TLS required)
 2. **Defender Phishing Simulation Override** — `PhishSimOverridePolicy` / `PhishSimOverrideRule` (`-SenderIpRanges` + `-Domains`)
 3. **Advanced Delivery Simulation URL** — `<PUBLIC_IP>/*` (Tenant Allow/Block List, `AdvancedDelivery`, no expiration)
 4. **Exchange Mail Flow Transport Rule** — `Aptino Phishing Sim - SCL -1` (priority `0`, bypasses spam filtering)
@@ -94,7 +94,8 @@ You can also run any script directly without the menu:
 ## Notes
 
 - **Dynamic Public IP:** On EC2, a **reboot** keeps the same public IP, while a **stop + start** assigns a new one. Re-run option `1` (or `2`) whenever the IP changes; all commands are idempotent and update existing rules.
-- **Connector Type Fallback:** `configure-m365.ps1` tries `-ConnectorType OnPremises` first and automatically falls back to `-ConnectorType Partner -SenderDomains "*"` if Exchange rejects `OnPremises`.
+- **Partner Connector & TLS:** `configure-m365.ps1` configures a `Partner` inbound connector (`-SenderDomains "*"`) with `-RequireTls $true`. Ensure your Postfix relay uses TLS (`smtp_tls_security_level = encrypt`).
+- **Propagation:** After applying Defender Advanced Delivery changes, wait **15–60 minutes** before running a pilot test.
 - **Advanced Delivery URLs:** Option `2` replaces other Advanced Delivery URL entries with `<PUBLIC_IP>/*`. If your tenant already has other simulation URLs registered, use `-SimUrl` or update `configure-m365.ps1` to preserve them.
 - **Execution Policy:** If PowerShell blocks script execution, run:
   ```powershell

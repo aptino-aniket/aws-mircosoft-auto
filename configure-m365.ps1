@@ -26,32 +26,24 @@ Import-Module ExchangeOnlineManagement
 Connect-ExchangeOnline -ShowBanner:$false
 
 try {
-  # 1. Exchange Inbound Connector (trust public IP)
-  Write-Host "[1/4] Configuring Exchange Inbound Connector: $ConnectorName ($PublicIp)" -ForegroundColor Cyan
+  # 1. Exchange Inbound Connector (Partner -> Office 365, trust public IP, require TLS)
+  Write-Host "[1/4] Configuring Exchange Inbound Connector: $ConnectorName ($PublicIp, TLS required)" -ForegroundColor Cyan
   $connector = Get-InboundConnector -Identity $ConnectorName -ErrorAction SilentlyContinue
   if ($connector) {
     Set-InboundConnector `
       -Identity $ConnectorName `
       -Enabled $true `
-      -SenderIPAddresses $PublicIp | Out-Null
+      -SenderDomains "*" `
+      -SenderIPAddresses $PublicIp `
+      -RequireTls $true | Out-Null
   } else {
-    try {
-      New-InboundConnector `
-        -Name $ConnectorName `
-        -ConnectorType OnPremises `
-        -Enabled $true `
-        -SenderIPAddresses $PublicIp `
-        -RequireTls $false | Out-Null
-    } catch {
-      Write-Warning "OnPremises connector failed; retrying as Partner connector..."
-      New-InboundConnector `
-        -Name $ConnectorName `
-        -ConnectorType Partner `
-        -Enabled $true `
-        -SenderDomains "*" `
-        -SenderIPAddresses $PublicIp `
-        -RequireTls $false | Out-Null
-    }
+    New-InboundConnector `
+      -Name $ConnectorName `
+      -ConnectorType Partner `
+      -Enabled $true `
+      -SenderDomains "*" `
+      -SenderIPAddresses $PublicIp `
+      -RequireTls $true | Out-Null
   }
 
   # 2. Defender Advanced Delivery: Phishing Simulation Policy & Rule
@@ -112,7 +104,7 @@ try {
   }
 
   Write-Host "`nVerification:" -ForegroundColor Green
-  Get-InboundConnector -Identity $ConnectorName | Format-List Name,Enabled,ConnectorType,SenderIPAddresses
+  Get-InboundConnector -Identity $ConnectorName | Format-List Name,Enabled,ConnectorType,SenderIPAddresses,RequireTls
   Get-ExoPhishSimOverrideRule | Format-List Name,Enabled,SenderIpRanges,Domains
   Get-TenantAllowBlockListItems -ListType Url -ListSubType AdvancedDelivery | Format-Table Value,Action,ExpirationDate
   Get-TransportRule -Identity $TransportRuleName | Format-List Name,State,SenderIpRanges,SetSCL
