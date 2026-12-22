@@ -66,11 +66,11 @@ Prompts for an existing **Public IP** and **simulation sender domains**, then id
 
 Prints a verification summary before disconnecting.
 
-### Option `3` — Undo all M365 changes
-Asks for confirmation (`y`), then removes all 4 items in reverse order:
+### Option `3` — Undo M365 changes (scoped)
+Asks for confirmation (`y`), then safely removes **only the entries managed by this tool** (using local `.m365-state.json`, or a Public IP you provide):
 1. Mail Flow Transport Rule (`Aptino Phishing Sim - SCL -1`)
-2. Advanced Delivery Simulation URL(s)
-3. Defender Phishing Simulation Override Rule & Policy (`PhishSimOverridePolicy`)
+2. Advanced Delivery Simulation URL — removes **only** this tool's tracked URL (preserves any unrelated URLs)
+3. Defender Phishing Simulation Override — removes **only** this tool's tracked IP (preserves other IPs/domains; only deletes the rule/policy if no other IPs remain)
 4. Exchange Inbound Connector (`Aptino Phishing Simulation Engine`)
 
 Safe to re-run — anything already deleted is skipped.
@@ -86,9 +86,9 @@ You can also run any script directly without the menu:
 # Configure M365 only
 .\configure-m365.ps1 -PublicIp "13.235.45.10" -Domains "aptino.com" -SimUrl "13.235.45.10/*"
 
-# Undo M365 changes (all Advanced Delivery URLs, or pass -SimUrl to remove one)
+# Undo M365 changes (reads .m365-state.json automatically, or pass -PublicIp / -SimUrl explicitly)
 .\remove-m365.ps1
-.\remove-m365.ps1 -SimUrl "13.235.45.10/*"
+.\remove-m365.ps1 -PublicIp "13.235.45.10" -SimUrl "13.235.45.10/*"
 ```
 
 ## Notes
@@ -96,7 +96,7 @@ You can also run any script directly without the menu:
 - **Dynamic Public IP:** On EC2, a **reboot** keeps the same public IP, while a **stop + start** assigns a new one. Re-run option `1` (or `2`) whenever the IP changes; all commands are idempotent and update existing rules.
 - **Partner Connector & TLS:** `configure-m365.ps1` configures a `Partner` inbound connector (`-SenderDomains "*"`) with `-RequireTls $true`. Ensure your Postfix relay uses TLS (`smtp_tls_security_level = encrypt`).
 - **Propagation:** After applying Defender Advanced Delivery changes, wait **15–60 minutes** before running a pilot test.
-- **Advanced Delivery URLs:** Option `2` replaces other Advanced Delivery URL entries with `<PUBLIC_IP>/*`. If your tenant already has other simulation URLs registered, use `-SimUrl` or update `configure-m365.ps1` to preserve them.
+- **Scoped State (`.m365-state.json`):** `configure-m365.ps1` records the managed IP and simulation URL in `.m365-state.json` (gitignored). On IP rotation or undo, only this tool's IP/URL are updated or removed — unrelated Advanced Delivery URLs and Defender override entries created elsewhere in the tenant are never touched.
 - **Execution Policy:** If PowerShell blocks script execution, run:
   ```powershell
   Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
