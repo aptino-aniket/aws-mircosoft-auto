@@ -4,7 +4,8 @@
 # Scripts that set $AuditOptional = $true (undo, stop) warn and continue if S3 is unavailable.
 
 $AuditBucket = $env:PHISH_AUDIT_BUCKET
-$AuditLocalFile = Join-Path $env:LOCALAPPDATA "AptinoPhishSim\audit.jsonl"
+$AuditBaseDir = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } elseif ($env:XDG_DATA_HOME) { $env:XDG_DATA_HOME } else { Join-Path $HOME ".local/share" }
+$AuditLocalFile = Join-Path (Join-Path $AuditBaseDir "AptinoPhishSim") "audit.jsonl"
 if (-not $AuditRunId) { $AuditRunId = [guid]::NewGuid().ToString() }
 
 function Stop-OrWarn([string]$Message) {
