@@ -12,7 +12,7 @@ Follow these steps in order to start your AWS EC2 phishing simulation server, fe
    aws --version
    ```
    If it is **not** installed, please install [AWS CLI v2](https://aws.amazon.com/cli/) and restart PowerShell.
-2. Configure your credentials (needs `ec2:StartInstances` and `ec2:DescribeInstances` permissions):
+2. Configure your credentials (needs `ec2:StartInstances`, `ec2:StopInstances` and `ec2:DescribeInstances` permissions):
    ```powershell
    aws configure
    ```
@@ -28,6 +28,23 @@ Install-Module ExchangeOnlineManagement -Scope CurrentUser -Force
 Make sure the M365 account you sign in with has:
 - **Exchange Administrator** (or Global Admin) — for the Inbound Connector and `SCL -1` Transport Rule.
 - **Security Administrator** (or Global Admin) — for Defender Advanced Delivery and Simulation URLs.
+
+### 1.4 Create the Audit Log Bucket (one time, AWS admin)
+Each step saves a record to an S3 bucket with **Object Lock (COMPLIANCE)**. Until the retention period ends, **nobody can delete or change a record, not even the AWS root user**, so agree the number of days first (365 below is an example).
+```powershell
+$bucket = "<your-unique-audit-bucket-name>"
+aws s3api create-bucket --bucket $bucket --region ap-south-1 --create-bucket-configuration LocationConstraint=ap-south-1 --object-lock-enabled-for-bucket
+aws s3api put-object-lock-configuration --bucket $bucket --object-lock-configuration "ObjectLockEnabled=Enabled,Rule={DefaultRetention={Mode=COMPLIANCE,Days=365}}"
+```
+On each laptop that runs the menu, set the bucket name once, then open a new window:
+```powershell
+setx PHISH_AUDIT_BUCKET "<your-unique-audit-bucket-name>"
+```
+The AWS user running the menu needs `s3:PutObject` and `s3:GetBucketObjectLockConfiguration` on this bucket.
+
+- Options `1` and `2` **do not start** if the audit bucket is unavailable.
+- Options `3` and `4` warn and **continue**, so a logging problem never leaves the IP trusted or the VM running. Those records are then only in the local copy, which is not immutable.
+- Local copy: `%LOCALAPPDATA%\AptinoPhishSim\audit.jsonl`
 
 ---
 
@@ -52,6 +69,7 @@ You will see:
   1. Start AWS EC2, fetch public IP & configure M365
   2. Configure M365 only (using an existing public IP)
   3. Undo all M365 changes
+  4. Stop AWS EC2 (run 3 first)
   0. Exit
 ```
 
@@ -82,6 +100,12 @@ You will see:
 1. Type `3` and press **Enter**, then confirm with `y`.
 2. Sign in to Microsoft 365 when prompted.
 3. Removes the `SCL -1` Transport Rule, Advanced Delivery Simulation URLs, Defender Phishing Simulation Rule & Policy, and Exchange Inbound Connector.
+
+### Option `4` — Stop EC2
+1. Run Option `3` first, so M365 no longer trusts the IP before AWS releases it.
+2. Type `4` and press **Enter**.
+3. Enter the **AWS EC2 Instance ID** and **Region**, then confirm with `y`.
+4. The script stops the instance and waits until it is `stopped`.
 
 ---
 

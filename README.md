@@ -7,10 +7,12 @@ Simple PowerShell scripts to start an AWS EC2 instance, fetch its public IP, and
 | File | Purpose |
 | --- | --- |
 | `run-menu.bat` | One-click Windows launcher for `menu.ps1` (double-click in File Explorer) |
-| `menu.ps1` | Interactive menu (`1`, `2`, `3`, `0`) |
+| `menu.ps1` | Interactive menu (`1`, `2`, `3`, `4`, `0`) with error handling |
 | `start-and-whitelist.ps1` | Starts EC2 by Instance ID, fetches its public IP, and runs `configure-m365.ps1` |
 | `configure-m365.ps1` | Configures Exchange Inbound Connector, Defender Phishing Simulation override, Advanced Delivery simulation URL, and `SCL -1` Transport Rule |
 | `remove-m365.ps1` | Removes all M365 rules/policies created by `configure-m365.ps1` |
+| `stop-ec2.ps1` | Stops the EC2 instance after M365 rules are removed |
+| `audit.ps1` | Immutable S3 Object Lock (`COMPLIANCE`) + local JSONL audit logging helper |
 | `STEPS.md` | Full step-by-step setup & usage guide |
 | `commad.md` | Command-by-command reference for all 3 scripts |
 
@@ -27,6 +29,7 @@ Simple PowerShell scripts to start an AWS EC2 instance, fetch its public IP, and
   1. Start AWS EC2, fetch public IP & configure M365
   2. Configure M365 only (using an existing public IP)
   3. Undo all M365 changes
+  4. Stop AWS EC2 (run 3 first)
   0. Exit
 ```
 
