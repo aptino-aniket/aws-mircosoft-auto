@@ -24,8 +24,13 @@ while true; do
   rc=0
   case "$choice" in
     1)
-      read -r -p "AWS EC2 Instance ID (e.g. i-0123456789abcdef0): " instance_id
+      if [[ -n "$SELF_INSTANCE_ID" ]]; then
+        read -r -p "AWS EC2 Instance ID (Enter for this server, $SELF_INSTANCE_ID): " instance_id
+      else
+        read -r -p "AWS EC2 Instance ID (e.g. i-0123456789abcdef0): " instance_id
+      fi
       instance_id="$(trim "$instance_id")"
+      instance_id="${instance_id:-$SELF_INSTANCE_ID}"
       if [[ -z "$instance_id" ]]; then
         echo "Instance ID is required."
         continue

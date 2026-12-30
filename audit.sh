@@ -115,17 +115,101 @@ audit_init() {
   fi
 }
 
-# Pre-check AWS CLI and login with clear exception handling
+# Read one value from the EC2 metadata service (IMDSv2). Fails quickly when not on EC2.
+ec2_metadata() {
+  local base="http://169.254.169.254/latest" token
+  token="$(curl -fsS --noproxy '*' --max-time 1 -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 60" "$base/api/token" 2>/dev/null)" || return 1
+  curl -fsS --noproxy '*' --max-time 1 -H "X-aws-ec2-metadata-token: $token" "$base/meta-data/$1" 2>/dev/null
+}
+
+# When this script itself runs on an EC2 server: its own instance ID and region (otherwise empty)
+SELF_INSTANCE_ID=""
+IS_WSL="false"
+if [[ "$(uname -s)" == "Linux" ]]; then
+  if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then
+    IS_WSL="true"
+  elif command -v curl >/dev/null 2>&1; then
+    SELF_INSTANCE_ID="$(ec2_metadata instance-id || true)"
+    if [[ -n "$SELF_INSTANCE_ID" && -z "${AWS_REGION:-}${AWS_DEFAULT_REGION:-}" ]]; then
+      AWS_REGION="$(ec2_metadata placement/region || true)"
+      if [[ -n "$AWS_REGION" ]]; then export AWS_REGION; else unset AWS_REGION; fi
+    fi
+  fi
+  # No screen (SSH session): sign in to Microsoft 365 with a code typed on another device
+  if [[ "$IS_WSL" == "false" && -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+    M365_DEVICE_LOGIN="${M365_DEVICE_LOGIN:-true}"
+  fi
+fi
+
+aws_identity() { aws sts get-caller-identity --query Arn --output text 2>&1; }
+
+# Sign in to AWS. Reuses a valid session; otherwise starts the login that fits the profile.
 check_aws_login() {
   if ! command -v aws >/dev/null 2>&1; then
     echo "[AWS ERROR] AWS CLI is not installed or not in PATH. Install AWS CLI v2 (STEPS.md 1.1)." >&2
     return 1
   fi
 
-  local id_err
-  if ! id_err="$(aws sts get-caller-identity --output text 2>&1)"; then
-    echo "[AWS ERROR] AWS login failed or credentials expired. Run 'aws configure' or 'aws sso login' (STEPS.md 1.1)." >&2
-    echo "Details: $id_err" >&2
+  local out
+  if out="$(aws_identity)"; then
+    echo "AWS: signed in as $(trim "$out")"
+    return 0
+  fi
+
+  # Only a credential problem can be fixed by logging in (not a network or permission error)
+  case "$out" in
+    *[Cc]redentials*|*[Ee]xpired*|*InvalidClientTokenId*|*SignatureDoesNotMatch*|*SSO*|*sso*|*"config profile"*) ;;
+    *)
+      echo "[AWS ERROR] Could not verify the AWS session. This does not look like a login problem." >&2
+      echo "Details: $out" >&2
+      return 1
+      ;;
+  esac
+
+  if [[ -n "${AWS_ACCESS_KEY_ID:-}" ]]; then
+    echo "[AWS LOGIN ERROR] The AWS_ACCESS_KEY_ID environment variables are invalid or expired. Refresh or unset them, then retry." >&2
+    echo "Details: $out" >&2
+    return 1
+  fi
+  # Personal keys must not be stored on a server, so never start 'aws configure' there
+  if [[ -n "$SELF_INSTANCE_ID" ]]; then
+    echo "[AWS LOGIN ERROR] This EC2 server has no working AWS credentials. Attach or fix its IAM role (STEPS.md, 'Run on the course server')." >&2
+    echo "Details: $out" >&2
+    return 1
+  fi
+  if [[ ! -t 0 ]]; then
+    echo "[AWS LOGIN ERROR] Not signed in, and there is no terminal to sign in from. Run 'aws sso login' or 'aws configure' first." >&2
+    echo "Details: $out" >&2
+    return 1
+  fi
+
+  echo "AWS: not signed in, or the session expired. Starting login ..."
+  if aws configure get sso_session >/dev/null 2>&1 || aws configure get sso_start_url >/dev/null 2>&1; then
+    if ! aws sso login; then
+      echo "[AWS LOGIN ERROR] AWS SSO login failed or was cancelled." >&2
+      return 1
+    fi
+  elif ! aws configure; then
+    echo "[AWS LOGIN ERROR] 'aws configure' failed or was cancelled." >&2
+    return 1
+  fi
+
+  if ! out="$(aws_identity)"; then
+    echo "[AWS LOGIN ERROR] Still not signed in. Check AWS_PROFILE and your credentials." >&2
+    echo "Details: $out" >&2
+    return 1
+  fi
+  echo "AWS: signed in as $(trim "$out")"
+}
+
+is_ipv4() {
+  local octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+  [[ "$1" =~ ^$octet\.$octet\.$octet\.$octet$ ]]
+}
+
+require_instance_id() {
+  if ! [[ "$1" =~ ^i-([0-9a-f]{8}|[0-9a-f]{17})$ ]]; then
+    echo "[AWS ERROR] '$1' is not a valid EC2 instance ID (e.g. i-0123456789abcdef0)." >&2
     return 1
   fi
 }
@@ -197,7 +281,11 @@ run_temp_ps() {
     ps_args+=(-ExecutionPolicy Bypass)
   fi
 
-  "$ps_bin" "${ps_args[@]}" -File "$ps_path" || rc=$?
+  # WSL passes only the variables named in WSLENV to Windows programs
+  local name wsl_env="${WSLENV:-}"
+  for name in ${!PHISH_*}; do wsl_env="${wsl_env:+$wsl_env:}$name"; done
+
+  WSLENV="$wsl_env" "$ps_bin" "${ps_args[@]}" -File "$ps_path" || rc=$?
   rm -f "$tmp_ps"
   return "$rc"
 }

@@ -75,6 +75,39 @@ You will see:
 
 ---
 
+### Bash version (Windows, Linux, macOS)
+On Windows use Git Bash or WSL. You need AWS CLI v2, PowerShell 7 (`pwsh`; Windows PowerShell 5.1 also works on Windows) and the module from 1.2 installed in it. Microsoft provides these Exchange and Defender commands only through PowerShell, so the bash scripts call it for you.
+
+```bash
+export PHISH_AUDIT_BUCKET="<your-unique-audit-bucket-name>"
+bash menu.sh
+# or directly: instance ID, sender domains, region
+bash start-and-whitelist.sh i-0123456789abcdef0 "aptino.com" ap-south-1
+```
+
+The scripts sign you in to AWS (`aws sso login` or `aws configure`) if there is no valid session, then open the Microsoft 365 sign-in, with up to 3 attempts. On Linux without a screen, the Microsoft sign-in shows a code to enter at the address it prints, using the browser on your laptop (needs PowerShell 7).
+
+### Run on the course server (Ubuntu 24.04 EC2)
+One-time setup, on the server. AWS CLI v2 should already be there (`aws --version`).
+
+```bash
+curl -fsSL https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb -o /tmp/ms-prod.deb
+sudo dpkg -i /tmp/ms-prod.deb
+sudo apt-get update && sudo apt-get install -y powershell
+pwsh -NoProfile -Command "Install-Module ExchangeOnlineManagement -Scope CurrentUser -Force"
+```
+
+- Do **not** run `aws configure` on the server. The script uses the server's IAM role, which needs `s3:PutObject` and `s3:GetBucketObjectLockConfiguration` on the audit bucket.
+- If the target is **the server itself**, the script skips the start and reads the public IP locally, so the role needs no EC2 permissions. To start or stop a **different** instance, the role also needs `ec2:StartInstances`, `ec2:StopInstances` and `ec2:DescribeInstances`.
+- The bash script refuses to stop the server it is running on, because that would take the course site down.
+
+```bash
+export PHISH_AUDIT_BUCKET="<your-unique-audit-bucket-name>"
+bash menu.sh      # option 1, then press Enter to use this server
+```
+
+---
+
 ## Step 4: Choose Your Action
 
 ### Option `1` — Start EC2 + Auto-Fetch Public IP + Configure M365
@@ -114,6 +147,34 @@ You will see:
 1. **Wait 15–60 minutes** after running Option `1` or `2` for Defender Advanced Delivery to propagate.
 2. Confirm Postfix on EC2 has `smtp_tls_security_level = encrypt` (TLS required by the Inbound Connector).
 3. Send a test email to a `@aptino.com` inbox and verify it lands in the **Primary Inbox**.
+
+---
+
+## One command: whitelist → send → revert (`run-phish-cycle.sh`)
+
+For a server whose **public IP changes between runs**. It checks the app's safety flags, whitelists the
+IP in Microsoft 365, waits for Defender, sends through the app, waits for the round and the Postfix
+queue to finish, then removes the whitelisting. The removal also runs if a step fails.
+
+> **Warning:** setup replaces, and the revert deletes, **all** phishing-simulation IPs, domains and URLs
+> in the tenant, including ones added by hand. It also deletes the `GoPhish Phishing Simulation Relay`
+> connector. Earlier settings are not restored, so record them first.
+>
+> If the server keeps a **permanent Elastic IP**, do not use this script. Configure Microsoft 365 once
+> and leave it in place.
+
+```bash
+export PHISH_AUDIT_BUCKET="<your-unique-audit-bucket-name>"
+bash run-phish-cycle.sh --admin-email <admin@aptino.com> --dry-run   # checks only, changes nothing
+bash run-phish-cycle.sh --admin-email <admin@aptino.com>             # canary mailbox only
+bash run-phish-cycle.sh --admin-email <admin@aptino.com> --emails "a@aptino.com,b@aptino.com"
+```
+
+- It asks for the admin password, or reads it from `ADMIN_PASSWORD`. It needs `curl` and `python3`.
+- Waits: `--propagate-seconds` (default 1800) before sending, `--settle-seconds` (default 300) before reverting.
+- To sign in to Microsoft 365 without a person, set `M365_APP_ID`, `M365_ORG`, `M365_CERT_PATH` and,
+  if the certificate has one, `M365_CERT_PASSWORD`. Otherwise it uses the normal sign-in.
+- Run `bash run-phish-cycle.sh --help` for all options.
 
 ---
 

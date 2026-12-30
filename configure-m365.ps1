@@ -59,9 +59,34 @@ try {
       New-PhishSimOverridePolicy -Name $PolicyName | Out-Null
     }
 
-    $overrideRule = Get-ExoPhishSimOverrideRule -ErrorAction SilentlyContinue | Select-Object -First 1
+    $overrideRule = Get-ExoPhishSimOverrideRule -ErrorAction SilentlyContinue |
+      Where-Object { "$($_.Mode)" -ne "PendingDeletion" } | Select-Object -First 1
     if ($overrideRule) {
-      Set-ExoPhishSimOverrideRule -Identity $overrideRule.Identity -SenderIpRanges $PublicIp -Domains $Domains | Out-Null
+      # Set- has no -SenderIpRanges/-Domains: it only adds and removes entries, so send the difference
+      $props = $overrideRule.PSObject.Properties.Name
+      $domainProp = @("Domains", "SenderDomainIs") | Where-Object { $props -contains $_ } | Select-Object -First 1
+      if (-not $domainProp -or $props -notcontains "SenderIpRanges") {
+        throw "Cannot read the domains and IPs of the existing phishing simulation rule. Properties found: $($props -join ', ')"
+      }
+      $oldIps     = @($overrideRule.SenderIpRanges | ForEach-Object { "$_" } | Where-Object { $_ })
+      $oldDomains = @($overrideRule.$domainProp | ForEach-Object { "$_" } | Where-Object { $_ })
+
+      # Microsoft documents both -AddDomains and -AddSenderDomainIs; use the one this module has
+      $setCommand = Get-Command Set-ExoPhishSimOverrideRule
+      $suffix = if ($setCommand.Parameters.ContainsKey("AddDomains")) { "Domains" } else { "SenderDomainIs" }
+
+      $changes = @{}
+      $addIps        = @($PublicIp   | Where-Object { $oldIps -notcontains $_ })
+      $removeIps     = @($oldIps     | Where-Object { $_ -ne $PublicIp })
+      $addDomains    = @($Domains    | Where-Object { $oldDomains -notcontains $_ })
+      $removeDomains = @($oldDomains | Where-Object { $Domains -notcontains $_ })
+      if ($addIps.Count)        { $changes["AddSenderIpRanges"]    = $addIps }
+      if ($removeIps.Count)     { $changes["RemoveSenderIpRanges"] = $removeIps }
+      if ($addDomains.Count)    { $changes["Add$suffix"]           = $addDomains }
+      if ($removeDomains.Count) { $changes["Remove$suffix"]        = $removeDomains }
+      if ($changes.Count) {
+        Set-ExoPhishSimOverrideRule -Identity $overrideRule.Identity @changes | Out-Null
+      }
     } else {
       New-ExoPhishSimOverrideRule -Name $RuleName -Policy $PolicyName -SenderIpRanges $PublicIp -Domains $Domains | Out-Null
     }
