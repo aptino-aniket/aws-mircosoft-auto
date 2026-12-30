@@ -26,13 +26,18 @@ if [[ -z "$PUBLIC_IP" ]]; then
   exit 1
 fi
 
-if [[ -z "$SIM_URL" ]]; then
-  SIM_URL="${PUBLIC_IP}/*"
-fi
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=audit.sh
 source "$SCRIPT_DIR/audit.sh"
+
+if ! is_ipv4 "$PUBLIC_IP"; then
+  echo "[ERROR] '$PUBLIC_IP' is not a valid IPv4 address." >&2
+  exit 1
+fi
+
+if [[ -z "$SIM_URL" ]]; then
+  SIM_URL="${PUBLIC_IP}/*"
+fi
 
 # Pre-check PowerShell & ExchangeOnlineManagement module
 check_m365_prereqs
@@ -54,6 +59,10 @@ export PHISH_POLICY_NAME="$POLICY_NAME"
 export PHISH_RULE_NAME="$RULE_NAME"
 export PHISH_TRANSPORT_RULE_NAME="$TRANSPORT_RULE_NAME"
 export PHISH_DEVICE_LOGIN="$DEVICE_LOGIN"
+export M365_APP_ID="${M365_APP_ID:-}"
+export M365_ORG="${M365_ORG:-}"
+export M365_CERT_PATH="${M365_CERT_PATH:-}"
+export M365_CERT_PASSWORD="${M365_CERT_PASSWORD:-}"
 
 # Pass Exchange Online PowerShell commands through a temp .ps1 so stdin stays free for browser/device login
 PS_BODY="$(cat <<'EOF'
@@ -74,12 +83,38 @@ try {
   Write-Host "Connecting to Microsoft 365 / Entra ID (Exchange Online)..." -ForegroundColor Cyan
   Import-Module ExchangeOnlineManagement -ErrorAction Stop
 
-  $connectParams = @{ ShowBanner = $false; ErrorAction = "Stop" }
-  if ($UseDeviceLogin) { $connectParams.Device = $true }
-  Connect-ExchangeOnline @connectParams | Out-Null
-  $connected = $true
-  $upn = (Get-ConnectionInformation | Select-Object -Last 1).UserPrincipalName
-  Write-Host "      Signed in as: $upn" -ForegroundColor Green
+  $useCertAuth = [bool]($env:M365_APP_ID -and $env:M365_ORG -and $env:M365_CERT_PATH)
+  if (-not $useCertAuth -and $UseDeviceLogin -and $PSVersionTable.PSVersion.Major -lt 7) {
+    throw "Device-code login needs PowerShell 7 (pwsh). Install it, or unset M365_DEVICE_LOGIN."
+  }
+  $maxAttempts = 3
+  for ($attempt = 1; -not $connected; $attempt++) {
+    try {
+      $connectParams = @{ ShowBanner = $false; ErrorAction = "Stop" }
+      if ($useCertAuth) {
+        $connectParams.AppId = $env:M365_APP_ID
+        $connectParams.Organization = $env:M365_ORG
+        $connectParams.CertificateFilePath = $env:M365_CERT_PATH
+        if ($env:M365_CERT_PASSWORD) {
+          $connectParams.CertificatePassword = (ConvertTo-SecureString $env:M365_CERT_PASSWORD -AsPlainText -Force)
+        }
+      } elseif ($UseDeviceLogin) {
+        $connectParams.Device = $true
+      } elseif ($attempt -gt 1 -and (Get-Command Connect-ExchangeOnline).Parameters.ContainsKey("DisableWAM")) {
+        # Retry in the browser in case the Windows sign-in broker is the problem
+        $connectParams.DisableWAM = $true
+      }
+      # Device login prints its code to the output, so do not hide it
+      Connect-ExchangeOnline @connectParams | Out-Host
+      $connected = $true
+    } catch {
+      if ($attempt -ge $maxAttempts) { throw }
+      Write-Host "Sign-in attempt $attempt of $maxAttempts failed: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+  }
+  $connInfo = Get-ConnectionInformation | Select-Object -Last 1
+  $identity = if ($connInfo.UserPrincipalName) { $connInfo.UserPrincipalName } else { $connInfo.AppId }
+  Write-Host "      Signed in as: $identity" -ForegroundColor Green
 
   # Step 4: Exchange Inbound Connector (Partner -> Office 365, IP-trusted, TLS required)
   Write-Host "[4/7] Configuring Exchange Inbound Connector ($PublicIp, TLS required)..." -ForegroundColor Cyan
@@ -94,9 +129,34 @@ try {
   if (-not (Get-PhishSimOverridePolicy -Identity $PolicyName -ErrorAction SilentlyContinue)) {
     New-PhishSimOverridePolicy -Name $PolicyName | Out-Null
   }
-  $overrideRule = Get-ExoPhishSimOverrideRule -ErrorAction SilentlyContinue | Select-Object -First 1
+  $overrideRule = Get-ExoPhishSimOverrideRule -ErrorAction SilentlyContinue |
+    Where-Object { "$($_.Mode)" -ne "PendingDeletion" } | Select-Object -First 1
   if ($overrideRule) {
-    Set-ExoPhishSimOverrideRule -Identity $overrideRule.Identity -SenderIpRanges $PublicIp -Domains $Domains | Out-Null
+    # Set- has no -SenderIpRanges/-Domains: it only adds and removes entries, so send the difference
+    $props = $overrideRule.PSObject.Properties.Name
+    $domainProp = @("Domains", "SenderDomainIs") | Where-Object { $props -contains $_ } | Select-Object -First 1
+    if (-not $domainProp -or $props -notcontains "SenderIpRanges") {
+      throw "Cannot read the domains and IPs of the existing phishing simulation rule. Properties found: $($props -join ', ')"
+    }
+    $oldIps     = @($overrideRule.SenderIpRanges | ForEach-Object { "$_" } | Where-Object { $_ })
+    $oldDomains = @($overrideRule.$domainProp | ForEach-Object { "$_" } | Where-Object { $_ })
+
+    # Microsoft documents both -AddDomains and -AddSenderDomainIs; use the one this module has
+    $setCommand = Get-Command Set-ExoPhishSimOverrideRule
+    $suffix = if ($setCommand.Parameters.ContainsKey("AddDomains")) { "Domains" } else { "SenderDomainIs" }
+
+    $changes = @{}
+    $addIps        = @($PublicIp   | Where-Object { $oldIps -notcontains $_ })
+    $removeIps     = @($oldIps     | Where-Object { $_ -ne $PublicIp })
+    $addDomains    = @($Domains    | Where-Object { $oldDomains -notcontains $_ })
+    $removeDomains = @($oldDomains | Where-Object { $Domains -notcontains $_ })
+    if ($addIps.Count)        { $changes["AddSenderIpRanges"]    = $addIps }
+    if ($removeIps.Count)     { $changes["RemoveSenderIpRanges"] = $removeIps }
+    if ($addDomains.Count)    { $changes["Add$suffix"]           = $addDomains }
+    if ($removeDomains.Count) { $changes["Remove$suffix"]        = $removeDomains }
+    if ($changes.Count) {
+      Set-ExoPhishSimOverrideRule -Identity $overrideRule.Identity @changes | Out-Null
+    }
   } else {
     New-ExoPhishSimOverrideRule -Name $RuleName -Policy $PolicyName -SenderIpRanges $PublicIp -Domains $Domains | Out-Null
   }

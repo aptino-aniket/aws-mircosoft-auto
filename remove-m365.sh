@@ -23,6 +23,10 @@ export PHISH_CONNECTOR_NAME="${PHISH_CONNECTOR_NAME:-Aptino Phishing Simulation 
 export PHISH_POLICY_NAME="${PHISH_POLICY_NAME:-PhishSimOverridePolicy}"
 export PHISH_TRANSPORT_RULE_NAME="${PHISH_TRANSPORT_RULE_NAME:-Aptino Phishing Sim - SCL -1}"
 export PHISH_DEVICE_LOGIN="${M365_DEVICE_LOGIN:-false}"
+export M365_APP_ID="${M365_APP_ID:-}"
+export M365_ORG="${M365_ORG:-}"
+export M365_CERT_PATH="${M365_CERT_PATH:-}"
+export M365_CERT_PASSWORD="${M365_CERT_PASSWORD:-}"
 
 PS_BODY="$(cat <<'EOF'
 $ErrorActionPreference = "Stop"
@@ -38,10 +42,35 @@ try {
   Write-Host "Connecting to Microsoft 365 / Entra ID (Exchange Online)..." -ForegroundColor Cyan
   Import-Module ExchangeOnlineManagement -ErrorAction Stop
 
-  $connectParams = @{ ShowBanner = $false; ErrorAction = "Stop" }
-  if ($UseDeviceLogin) { $connectParams.Device = $true }
-  Connect-ExchangeOnline @connectParams | Out-Null
-  $connected = $true
+  $useCertAuth = [bool]($env:M365_APP_ID -and $env:M365_ORG -and $env:M365_CERT_PATH)
+  if (-not $useCertAuth -and $UseDeviceLogin -and $PSVersionTable.PSVersion.Major -lt 7) {
+    throw "Device-code login needs PowerShell 7 (pwsh). Install it, or unset M365_DEVICE_LOGIN."
+  }
+  $maxAttempts = 3
+  for ($attempt = 1; -not $connected; $attempt++) {
+    try {
+      $connectParams = @{ ShowBanner = $false; ErrorAction = "Stop" }
+      if ($useCertAuth) {
+        $connectParams.AppId = $env:M365_APP_ID
+        $connectParams.Organization = $env:M365_ORG
+        $connectParams.CertificateFilePath = $env:M365_CERT_PATH
+        if ($env:M365_CERT_PASSWORD) {
+          $connectParams.CertificatePassword = (ConvertTo-SecureString $env:M365_CERT_PASSWORD -AsPlainText -Force)
+        }
+      } elseif ($UseDeviceLogin) {
+        $connectParams.Device = $true
+      } elseif ($attempt -gt 1 -and (Get-Command Connect-ExchangeOnline).Parameters.ContainsKey("DisableWAM")) {
+        # Retry in the browser in case the Windows sign-in broker is the problem
+        $connectParams.DisableWAM = $true
+      }
+      # Device login prints its code to the output, so do not hide it
+      Connect-ExchangeOnline @connectParams | Out-Host
+      $connected = $true
+    } catch {
+      if ($attempt -ge $maxAttempts) { throw }
+      Write-Host "Sign-in attempt $attempt of $maxAttempts failed: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+  }
 
   # 1. Remove SCL -1 Transport Rule
   Write-Host "[1/4] Removing Transport Rule: $TransportRuleName" -ForegroundColor Cyan
