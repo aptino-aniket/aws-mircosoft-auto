@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cross-platform EC2 startup + public IP fetch + M365 configuration
-# Works on Linux, macOS, WSL, and Git Bash (Windows).
+# Cross-platform EC2 startup + public IP fetch + M365 configuration (Steps 1–7).
+# Works on Windows (Git Bash / WSL), Linux, and macOS.
 #
 # Usage:
-#   ./start-and-whitelist.sh <INSTANCE_ID> [SIM_DOMAINS] [AWS_REGION]
+#   ./start-and-whitelist.sh <INSTANCE_ID> [SIM_DOMAINS] [AWS_REGION] [SIM_URL]
 # Example:
 #   ./start-and-whitelist.sh i-0123456789abcdef0 "aptino.com" ap-south-1
 
 INSTANCE_ID="${1:-}"
 SIM_DOMAINS="${2:-aptino.com}"
 AWS_REGION_ARG="${3:-${AWS_REGION:-}}"
+SIM_URL_ARG="${4:-}"
 
 if [[ -z "$INSTANCE_ID" ]]; then
-  echo "Usage: $0 <INSTANCE_ID> [SIM_DOMAINS] [AWS_REGION]" >&2
+  echo "Usage: $0 <INSTANCE_ID> [SIM_DOMAINS] [AWS_REGION] [SIM_URL]" >&2
   exit 1
 fi
 
@@ -22,24 +23,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=audit.sh
 source "$SCRIPT_DIR/audit.sh"
 
-# Pre-check AWS CLI and login
-if ! command -v aws >/dev/null 2>&1; then
-  echo "[AWS ERROR] AWS CLI is not installed or not in PATH. Install AWS CLI v2 (STEPS.md 1.1)." >&2
-  exit 1
-fi
-
-if ! id_err="$(aws sts get-caller-identity --output text 2>&1)"; then
-  echo "[AWS ERROR] AWS login failed or credentials expired. Run 'aws configure' or 'aws sso login' (STEPS.md 1.1)." >&2
-  echo "Details: $id_err" >&2
-  exit 1
-fi
-
-# Verify PowerShell is available for the M365 step
-if ! PS_BIN="$(find_powershell)"; then
-  echo "[M365 ERROR] PowerShell (pwsh or powershell.exe) is not installed." >&2
-  echo "Install PowerShell 7 (pwsh) for Linux/macOS: https://learn.microsoft.com/powershell/scripting/install/installing-powershell" >&2
-  exit 1
-fi
+# Pre-check both AWS login and Azure/M365 prerequisites BEFORE starting the VM
+check_aws_login
+check_m365_prereqs
 
 # Strict immutable audit check (blocks if PHISH_AUDIT_BUCKET is not COMPLIANCE locked)
 audit_init
@@ -49,8 +35,8 @@ if [[ -n "$AWS_REGION_ARG" ]]; then
   AWS_ARGS+=(--region "$AWS_REGION_ARG")
 fi
 
-# 1. Start the EC2 instance
-echo "[1/3] Starting EC2 instance: $INSTANCE_ID ..."
+# Step 1: Based on AWS Instance ID, start the VM
+echo "[1/7] Starting EC2 instance: $INSTANCE_ID ..."
 write_audit_log "Start EC2" "STARTED"
 if ! out="$(aws ec2 start-instances "${AWS_ARGS[@]}" --instance-ids "$INSTANCE_ID" 2>&1)"; then
   write_audit_log "Start EC2" "FAILED" "$out" || true
@@ -70,8 +56,8 @@ if ! out="$(aws ec2 wait instance-running "${AWS_ARGS[@]}" --instance-ids "$INST
 fi
 write_audit_log "Wait for EC2 running" "SUCCESS" "$INSTANCE_ID"
 
-# 2. Fetch the public IP
-echo "[2/3] Fetching public IP for $INSTANCE_ID ..."
+# Step 2: Based on AWS Instance ID, fetch the public IP of the VM
+echo "[2/7] Fetching public IP for $INSTANCE_ID ..."
 write_audit_log "Fetch public IP" "STARTED"
 PUBLIC_IP=""
 for _ in $(seq 1 12); do
@@ -79,7 +65,7 @@ for _ in $(seq 1 12); do
     --instance-ids "$INSTANCE_ID" \
     --query 'Reservations[0].Instances[0].PublicIpAddress' \
     --output text 2>&1)"; then
-    result="$(printf '%s' "$result" | tr -d '\r' | xargs)"
+    result="$(trim "$result")"
     if [[ -n "$result" && "$result" != "None" ]]; then
       PUBLIC_IP="$result"
       break
@@ -97,19 +83,9 @@ fi
 write_audit_log "Fetch public IP" "SUCCESS" "$PUBLIC_IP"
 echo "      Public IP: $PUBLIC_IP"
 
-# 3. Configure Microsoft 365 (requires ExchangeOnlineManagement in PowerShell / pwsh)
-echo "[3/3] Configuring Microsoft 365 for IP $PUBLIC_IP ..."
-M365_PS_PATH="$(to_ps_path "$SCRIPT_DIR/configure-m365.ps1" "$PS_BIN")"
-
-PS_ARGS=(-NoProfile)
-if [[ "$PS_BIN" != "pwsh" ]]; then
-  PS_ARGS+=(-ExecutionPolicy Bypass)
-fi
-
-"$PS_BIN" "${PS_ARGS[@]}" \
-  -File "$M365_PS_PATH" \
-  -PublicIp "$PUBLIC_IP" \
-  -Domains "$SIM_DOMAINS" \
-  -SimUrl "${PUBLIC_IP}/*"
+# Step 3: Take the IP from Step 2 and pass it into M365 configuration (Steps 4–7)
+SIM_URL="${SIM_URL_ARG:-${PUBLIC_IP}/*}"
+echo "[3/7] Passing IP $PUBLIC_IP to whitelist Inbound Connector, Defender, Advanced Delivery ($SIM_URL) & SCL = -1 ..."
+bash "$SCRIPT_DIR/configure-m365.sh" "$PUBLIC_IP" "$SIM_DOMAINS" "$SIM_URL"
 
 echo "Done. EC2 $INSTANCE_ID ($PUBLIC_IP) is running and whitelisted in M365."

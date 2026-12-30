@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cross-platform EC2 stop script
-# Works on Linux, macOS, WSL, and Git Bash (Windows).
+# Cross-platform EC2 stop script.
+# Works on Windows (Git Bash / WSL), Linux, and macOS.
 #
 # Usage:
 #   ./stop-ec2.sh <INSTANCE_ID> [AWS_REGION]
@@ -21,16 +21,7 @@ AUDIT_OPTIONAL="true"
 source "$SCRIPT_DIR/audit.sh"
 
 # Pre-check AWS CLI and login
-if ! command -v aws >/dev/null 2>&1; then
-  echo "[AWS ERROR] AWS CLI is not installed or not in PATH. Install AWS CLI v2 (STEPS.md 1.1)." >&2
-  exit 1
-fi
-
-if ! id_err="$(aws sts get-caller-identity --output text 2>&1)"; then
-  echo "[AWS ERROR] AWS login failed or credentials expired. Run 'aws configure' or 'aws sso login' (STEPS.md 1.1)." >&2
-  echo "Details: $id_err" >&2
-  exit 1
-fi
+check_aws_login
 
 audit_init || true
 

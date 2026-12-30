@@ -20,6 +20,15 @@ if [[ -z "${AUDIT_RUN_ID:-}" ]]; then
 fi
 export AUDIT_RUN_ID
 
+# Pure bash whitespace/CR trim (safe on Linux, macOS, WSL, Git Bash; preserves quotes)
+trim() {
+  local s="${1:-}"
+  s="${s//$'\r'/}"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
 audit_stop_or_warn() {
   local msg="$1"
   if [[ "$AUDIT_OPTIONAL" == "true" ]]; then
@@ -93,11 +102,11 @@ audit_init() {
     if lock_mode="$(aws s3api get-object-lock-configuration \
       --bucket "$AUDIT_BUCKET" \
       --query 'ObjectLockConfiguration.Rule.DefaultRetention.Mode' \
-      --output text 2>/dev/null)" && [[ "$lock_mode" == "COMPLIANCE" ]]; then
+      --output text 2>/dev/null)" && [[ "$(trim "$lock_mode")" == "COMPLIANCE" ]]; then
       AUDIT_READY="true"
     fi
     if id_out="$(aws sts get-caller-identity --query Arn --output text 2>/dev/null)"; then
-      AUDIT_AWS_IDENTITY="$id_out"
+      AUDIT_AWS_IDENTITY="$(trim "$id_out")"
     fi
   fi
 
@@ -106,7 +115,22 @@ audit_init() {
   fi
 }
 
-# Helper to find PowerShell (PowerShell 7 'pwsh' on Linux/macOS/Windows, or 'powershell.exe' on Windows/WSL/Git Bash)
+# Pre-check AWS CLI and login with clear exception handling
+check_aws_login() {
+  if ! command -v aws >/dev/null 2>&1; then
+    echo "[AWS ERROR] AWS CLI is not installed or not in PATH. Install AWS CLI v2 (STEPS.md 1.1)." >&2
+    return 1
+  fi
+
+  local id_err
+  if ! id_err="$(aws sts get-caller-identity --output text 2>&1)"; then
+    echo "[AWS ERROR] AWS login failed or credentials expired. Run 'aws configure' or 'aws sso login' (STEPS.md 1.1)." >&2
+    echo "Details: $id_err" >&2
+    return 1
+  fi
+}
+
+# Find PowerShell (pwsh on Linux/macOS/Windows, or powershell.exe on Git Bash/WSL)
 find_powershell() {
   if command -v pwsh >/dev/null 2>&1; then
     echo "pwsh"
@@ -119,7 +143,7 @@ find_powershell() {
   fi
 }
 
-# Convert a script path for powershell.exe on Git Bash / WSL when needed
+# Convert a POSIX path to a Windows path when invoking powershell.exe from Git Bash or WSL
 to_ps_path() {
   local p="$1"
   local ps_bin="$2"
@@ -133,4 +157,47 @@ to_ps_path() {
     fi
   fi
   printf '%s' "$p"
+}
+
+# Pre-check PowerShell and ExchangeOnlineManagement module before starting EC2
+check_m365_prereqs() {
+  local ps_bin
+  if ! ps_bin="$(find_powershell)"; then
+    echo "[AZURE/M365 ERROR] PowerShell (pwsh or powershell.exe) is not installed." >&2
+    echo "Install PowerShell 7 (pwsh) for Windows/Linux/macOS: https://learn.microsoft.com/powershell/scripting/install/installing-powershell" >&2
+    return 1
+  fi
+
+  local ps_args=(-NoProfile)
+  if [[ "$ps_bin" != "pwsh" ]]; then
+    ps_args+=(-ExecutionPolicy Bypass)
+  fi
+
+  if ! "$ps_bin" "${ps_args[@]}" -Command "if (-not (Get-Module -ListAvailable -Name ExchangeOnlineManagement)) { exit 1 }" >/dev/null 2>&1; then
+    echo "[AZURE/M365 ERROR] ExchangeOnlineManagement module is not installed in '$ps_bin'." >&2
+    echo "Run: $ps_bin -Command \"Install-Module ExchangeOnlineManagement -Scope CurrentUser -Force\"" >&2
+    return 1
+  fi
+}
+
+# Run a temporary PowerShell script cleanly (keeps stdin free for interactive Entra ID / M365 login)
+run_temp_ps() {
+  local ps_body="$1"
+  local ps_bin tmp_base tmp_ps ps_path rc=0
+
+  ps_bin="$(find_powershell)"
+  tmp_base="$(mktemp)"
+  tmp_ps="${tmp_base}.ps1"
+  mv "$tmp_base" "$tmp_ps"
+  printf '%s\n' "$ps_body" > "$tmp_ps"
+
+  ps_path="$(to_ps_path "$tmp_ps" "$ps_bin")"
+  local ps_args=(-NoProfile)
+  if [[ "$ps_bin" != "pwsh" ]]; then
+    ps_args+=(-ExecutionPolicy Bypass)
+  fi
+
+  "$ps_bin" "${ps_args[@]}" -File "$ps_path" || rc=$?
+  rm -f "$tmp_ps"
+  return "$rc"
 }
