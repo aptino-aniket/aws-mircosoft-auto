@@ -3,32 +3,36 @@ set -euo pipefail
 
 # One-command EC2 phishing-simulation cycle for a VM whose public IP changes between runs:
 #   1. Auto-detect this server's current public IP (IMDSv2, with fallback)
-#   2. Pre-flight: check M365 prereqs, audit bucket, app API login, and /api/admin/phishing/check
+#   2. Pre-flight: check M365 prereqs, audit database, app API login, and /api/admin/phishing/check
 #   3. Whitelist in M365 via configure-m365.sh (Connector, Defender, Adv Delivery URL, SCL = -1)
-#   4. Wait for Defender propagation (default 1800s = 30 min; M365 needs 15-60 min)
+#   4. Wait for Defender propagation (default 3600s = 60 min; M365 needs 15-60 min)
 #   5. Trigger the real app send: POST /api/admin/phishing/send (blank emails = canary only)
 #   6. Poll GET /api/admin/phishing until sending == false, drain Postfix queue, sync, settle
-#   7. ALWAYS revert M365 settings via remove-m365.sh in an EXIT trap (even on failure or Ctrl+C)
+#   7. ALWAYS revert M365 settings via remove-m365.sh in an EXIT trap (even on failure, timeout, or Ctrl+C)
+#   8. Optional --auto-stop: arms 85m script revert watchdog + 90m OS dead-man's switch, stops EC2 after revert
 #
 # Usage:
 #   ./run-phish-cycle.sh [options]
 #
 # Options:
-#   --api-url URL             App API base URL (default: https://learning.aptino.com)
-#   --admin-email EMAIL       Admin email for POST /api/auth/login (or env ADMIN_EMAIL)
-#   --emails LIST             Comma-separated @aptino.com recipients (blank = canary only)
-#   --no-canary               Exclude canary when --emails is given
-#   --domain DOMAIN           P1 envelope domain for Defender (default: learning.aptino.com)
-#   --sim-url URL             Simulation URL for Advanced Delivery (default: https://learning.aptino.com/sim/*)
-#   --propagate-seconds SEC   Wait after whitelisting before sending (default: 1800)
-#   --settle-seconds SEC      Wait after queue drains before reverting M365 (default: 300)
-#   --send-timeout SEC        Max wait for app send round & mailq drain (default: 1800)
-#   --public-ip IP            Override auto-detected public IP
-#   --dry-run                 Run pre-flight checks & print plan without modifying M365 or sending
+#   --api-url URL                  App API base URL (default: https://learning.aptino.com)
+#   --admin-email EMAIL            Admin email for POST /api/auth/login (or env ADMIN_EMAIL)
+#   --emails LIST                  Comma-separated @aptino.com recipients (blank = canary only)
+#   --no-canary                    Exclude canary when --emails is given
+#   --domain DOMAIN                P1 envelope domain for Defender (default: learning.aptino.com)
+#   --sim-url URL                  Simulation URL for Advanced Delivery (default: https://learning.aptino.com/sim/*)
+#   --propagate-seconds SEC        Wait after whitelisting before sending (default: 3600 = 60 min)
+#   --settle-seconds SEC           Wait after queue drains before reverting M365 (default: 300 = 5 min)
+#   --send-timeout SEC             Max wait for app send round & mailq drain (default: 1800 = 30 min)
+#   --max-runtime-seconds SEC      Script revert watchdog (default: 5100 = 85 min; 0 to disable)
+#   --hard-shutdown-minutes MIN    OS fallback shutdown timer with --auto-stop (default: 90 = 1 hr 30 min)
+#   --auto-stop                    Schedule OS fallback shutdown (+90m) and stop this EC2 after revert succeeds
+#   --public-ip IP                 Override auto-detected public IP
+#   --dry-run                      Run pre-flight checks & print plan without modifying M365 or sending
 #
 # Environment:
 #   ADMIN_PASSWORD            Admin password (prompted silently if unset; never pass as a CLI flag)
-#   PHISH_AUDIT_BUCKET        S3 bucket with COMPLIANCE Object Lock (STEPS.md 1.4)
+#   PHISH_AUDIT_DATABASE_URL  PostgreSQL audit database, or DATABASE_URL (STEPS.md 1.4)
 #   M365_APP_ID / M365_ORG / M365_CERT_PATH [/ M365_CERT_PASSWORD]
 #                             Unattended Entra ID certificate auth (recommended on EC2)
 #   M365_DEVICE_LOGIN=true    Device-code login for interactive headless SSH runs
@@ -39,9 +43,12 @@ EMAILS_RAW=""
 INCLUDE_CANARY="true"
 SIM_DOMAIN="${PHISH_DOMAINS:-learning.aptino.com}"
 SIM_URL="${PHISH_SIM_URL:-https://learning.aptino.com/sim/*}"
-PROPAGATE_SECONDS="${PROPAGATE_SECONDS:-1800}"
+PROPAGATE_SECONDS="${PROPAGATE_SECONDS:-3600}"
 SETTLE_SECONDS="${SETTLE_SECONDS:-300}"
 SEND_TIMEOUT="${SEND_TIMEOUT:-1800}"
+MAX_RUNTIME_SECONDS="${MAX_RUNTIME_SECONDS:-5100}"
+HARD_SHUTDOWN_MINUTES="${HARD_SHUTDOWN_MINUTES:-90}"
+AUTO_STOP="false"
 PUBLIC_IP="${PUBLIC_IP:-}"
 DRY_RUN="false"
 
@@ -56,10 +63,13 @@ while [[ $# -gt 0 ]]; do
     --propagate-seconds) PROPAGATE_SECONDS="$2"; shift 2 ;;
     --settle-seconds) SETTLE_SECONDS="$2"; shift 2 ;;
     --send-timeout) SEND_TIMEOUT="$2"; shift 2 ;;
+    --max-runtime-seconds) MAX_RUNTIME_SECONDS="$2"; shift 2 ;;
+    --hard-shutdown-minutes) HARD_SHUTDOWN_MINUTES="$2"; shift 2 ;;
+    --auto-stop) AUTO_STOP="true"; shift ;;
     --public-ip) PUBLIC_IP="$2"; shift 2 ;;
     --dry-run) DRY_RUN="true"; shift ;;
     -h|--help)
-      sed -n '3,34p' "$0"
+      sed -n '3,38p' "$0"
       exit 0
       ;;
     *)
@@ -76,19 +86,25 @@ source "$SCRIPT_DIR/audit.sh"
 # Default connector name matching TASK_02_M365_TRUST.md unless overridden
 export PHISH_CONNECTOR_NAME="${PHISH_CONNECTOR_NAME:-GoPhish Phishing Simulation Relay}"
 
-# Temp files & revert state
+# Temp files, timers & revert state
 COOKIE_JAR="$(mktemp)"
 chmod 600 "$COOKIE_JAR"
 WHITELISTED="false"
 CLEANED_UP="false"
+REVERT_OK="true"
+SHUTDOWN_ARMED="false"
+WATCHDOG_PID=""
+MAIN_PID="$$"
 
 revert_m365() {
   if [[ "$WHITELISTED" == "true" && "$CLEANED_UP" != "true" ]]; then
     CLEANED_UP="true"
+    REVERT_OK="false"
     echo ""
     echo "[CLEANUP] Reverting all M365 whitelisting settings (always runs on exit)..."
     write_audit_log "Cycle cleanup (revert M365)" "STARTED" "IP $PUBLIC_IP" || true
     if bash "$SCRIPT_DIR/remove-m365.sh"; then
+      REVERT_OK="true"
       write_audit_log "Cycle cleanup (revert M365)" "SUCCESS" "IP $PUBLIC_IP" || true
       echo "[CLEANUP] M365 reverted cleanly."
     else
@@ -100,11 +116,35 @@ revert_m365() {
 
 on_exit() {
   local rc=$?
+  # Disable INT/TERM traps during cleanup so the revert isn't interrupted
+  trap '' INT TERM
+  if [[ -n "$WATCHDOG_PID" ]]; then
+    kill "$WATCHDOG_PID" 2>/dev/null || true
+    wait "$WATCHDOG_PID" 2>/dev/null || true
+  fi
   revert_m365
   rm -f "$COOKIE_JAR"
+
+  if [[ "$AUTO_STOP" == "true" && "$DRY_RUN" != "true" ]]; then
+    if [[ "$REVERT_OK" == "true" ]]; then
+      if [[ "$SHUTDOWN_ARMED" == "true" ]]; then
+        sudo -n shutdown -c 2>/dev/null || true
+      fi
+      echo "[AUTO-STOP] M365 cleanup confirmed. Stopping this EC2 instance now..."
+      write_audit_log "Auto-stop EC2" "SUCCESS" "Stopping after cycle exit (rc=$rc)" || true
+      sudo -n shutdown -h now "GoPhish cycle complete; M365 reverted." || \
+        echo "[AUTO-STOP WARNING] Could not run 'sudo -n shutdown -h now'. Stop the EC2 manually or wait for fallback timer." >&2
+    else
+      echo "[AUTO-STOP WARNING] M365 revert failed — NOT stopping immediately so you can inspect. OS fallback timer (+${HARD_SHUTDOWN_MINUTES}m) remains active if armed." >&2
+    fi
+  elif [[ "$SHUTDOWN_ARMED" == "true" ]]; then
+    sudo -n shutdown -c 2>/dev/null || true
+  fi
   exit "$rc"
 }
-trap on_exit EXIT INT TERM
+trap on_exit EXIT
+trap 'echo "[SIGNAL] Interrupted (SIGINT) — running guaranteed M365 revert..." >&2; exit 130' INT
+trap 'echo "[SIGNAL] Watchdog/SIGTERM received — running guaranteed M365 revert..." >&2; exit 143' TERM
 
 # Require curl and python3 (used for safe JSON encoding/parsing without jq dependency)
 for cmd in curl python3; do
@@ -152,6 +192,8 @@ echo "      API Base URL:   $API_URL"
 echo "      Connector:      $PHISH_CONNECTOR_NAME"
 echo "      Propagate wait: ${PROPAGATE_SECONDS}s"
 echo "      Settle wait:    ${SETTLE_SECONDS}s"
+echo "      Watchdog limit: ${MAX_RUNTIME_SECONDS}s ($(( MAX_RUNTIME_SECONDS / 60 ))m)"
+echo "      Auto-stop EC2:  $AUTO_STOP (hard fallback: +${HARD_SHUTDOWN_MINUTES}m)"
 
 if [[ -z "$ADMIN_EMAIL" ]]; then
   read -r -p "Admin email (@aptino.com) for $API_URL: " ADMIN_EMAIL
@@ -176,7 +218,7 @@ if [[ "$DRY_RUN" != "true" ]]; then
   check_m365_prereqs
   audit_init
 else
-  echo "      (dry-run) skipping M365 module & S3 Object Lock enforcement."
+  echo "      (dry-run) skipping M365 module & audit database checks."
 fi
 
 # Login to the app API (sets HTTP session cookie in COOKIE_JAR)
@@ -220,12 +262,34 @@ fi
 if [[ "$DRY_RUN" == "true" ]]; then
   echo ""
   echo "[DRY-RUN] Pre-flight passed. Would:"
-  echo "  1. Whitelist IP $PUBLIC_IP (domain $SIM_DOMAIN, URL $SIM_URL, SCL = -1)"
-  echo "  2. Wait ${PROPAGATE_SECONDS}s for Defender propagation"
-  echo "  3. POST $API_URL/api/admin/phishing/send"
-  echo "  4. Poll GET $API_URL/api/admin/phishing until sending=false, wait for Postfix queue empty, sync, wait ${SETTLE_SECONDS}s"
-  echo "  5. Always run remove-m365.sh on exit"
+  echo "  1. Arm ${MAX_RUNTIME_SECONDS}s revert watchdog$([[ "$AUTO_STOP" == "true" ]] && echo " + +${HARD_SHUTDOWN_MINUTES}m OS shutdown timer")"
+  echo "  2. Whitelist IP $PUBLIC_IP (domain $SIM_DOMAIN, URL $SIM_URL, SCL = -1)"
+  echo "  3. Wait ${PROPAGATE_SECONDS}s for Defender propagation"
+  echo "  4. POST $API_URL/api/admin/phishing/send"
+  echo "  5. Poll GET $API_URL/api/admin/phishing until sending=false, wait for Postfix queue empty, sync, wait ${SETTLE_SECONDS}s"
+  echo "  6. Always run remove-m365.sh on exit$([[ "$AUTO_STOP" == "true" ]] && echo " and then stop this EC2")"
   exit 0
+fi
+
+# Arm OS-level dead-man's switch (Layer 2) and script revert watchdog (Layer 1)
+if [[ "$AUTO_STOP" == "true" ]] && (( HARD_SHUTDOWN_MINUTES > 0 )); then
+  if sudo -n shutdown -h "+${HARD_SHUTDOWN_MINUTES}" "Fallback: GoPhish cycle exceeded ${HARD_SHUTDOWN_MINUTES} min" >/dev/null 2>&1; then
+    SHUTDOWN_ARMED="true"
+    echo "      Armed OS fallback shutdown in +${HARD_SHUTDOWN_MINUTES} minutes."
+  else
+    echo "      Warning: 'sudo -n shutdown' not available — OS hard fallback timer was NOT armed." >&2
+  fi
+fi
+
+if (( MAX_RUNTIME_SECONDS > 0 )); then
+  (
+    sleep "$MAX_RUNTIME_SECONDS" &
+    sleep_pid=$!
+    trap 'kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM
+    wait "$sleep_pid" || exit 0
+    kill -TERM "$MAIN_PID" 2>/dev/null || true
+  ) &
+  WATCHDOG_PID=$!
 fi
 
 # Phase 1: Whitelist in M365 (arm trap BEFORE calling so partial changes still revert)
